@@ -4,33 +4,45 @@ set -euo pipefail
 cd "$(dirname "$0")"
 ./teardown.sh
 
-ip netns add router
-ip netns add db
-ip netns add private
+for ns in router db private public; do ip netns add "$ns"; done
 
-# db <-> router (10.0.2.0/28)
-ip link add vdb type veth peer name vrt
-ip link set vdb netns db
-ip link set vrt netns router
-ip netns exec db     ip addr add 10.0.2.2/28 dev vdb
-ip netns exec router ip addr add 10.0.2.1/28 dev vrt
-ip netns exec db     ip link set vdb up
-ip netns exec router ip link set vrt up
+# cable <ns_a> <if_a> <ip_a> <ns_b> <if_b> <ip_b>: провод между двумя namespace
+cable() {
+  ip link add "$2" type veth peer name "$5"
+  ip link set "$2" netns "$1"
+  ip link set "$5" netns "$4"
+  ip netns exec "$1" ip addr add "$3" dev "$2"
+  ip netns exec "$4" ip addr add "$6" dev "$5"
+  ip netns exec "$1" ip link set "$2" up
+  ip netns exec "$4" ip link set "$5" up
+}
 
-# private <-> router (10.0.1.0/24)
-ip link add vpr type veth peer name vrp
-ip link set vpr netns private
-ip link set vrp netns router
-ip netns exec private ip addr add 10.0.1.2/24 dev vpr
-ip netns exec router  ip addr add 10.0.1.1/24 dev vrp
-ip netns exec private ip link set vpr up
-ip netns exec router  ip link set vrp up
+cable db      vdb 10.0.2.2/28 router vrt 10.0.2.1/28
+cable private vpr 10.0.1.2/24 router vrp 10.0.1.1/24
+cable public  vpu 10.0.0.2/26 router vru 10.0.0.1/26
 
 # router пересылает чужие пакеты
 ip netns exec router sysctl -w net.ipv4.ip_forward=1
 
-# всё "остальное" уходит на router
+# маршруты: public и private отправляют "всё остальное" на router,
+# db знает только нашу сеть (0.0.0.0/0 у неё нет, интернета нет)
+ip netns exec public  ip route add default via 10.0.0.1
 ip netns exec private ip route add default via 10.0.1.1
-ip netns exec db      ip route add default via 10.0.2.1
+ip netns exec db      ip route add 10.0.0.0/16 via 10.0.2.1
 
-echo "Готово. Проверка: sudo ip netns exec private ping -c 2 10.0.2.2"
+# провод router <-> сама виртуалка (она играет роль провайдера)
+ip link add vhost type veth peer name vup
+ip link set vup netns router
+ip addr add 10.99.0.1/30 dev vhost
+ip link set vhost up
+ip netns exec router ip addr add 10.99.0.2/30 dev vup
+ip netns exec router ip link set vup up
+ip netns exec router ip route add default via 10.99.0.1
+
+# виртуалка пересылает пакеты и подменяет адрес (NAT) для router
+sysctl -w net.ipv4.ip_forward=1
+iptables -t nat -A POSTROUTING -s 10.99.0.0/30 -o enp0s3 -j MASQUERADE
+
+echo "Готово."
+echo "Проверка: sudo ip netns exec public ping -c 2 10.0.2.2"
+echo "          sudo ip netns exec router ping -c 2 8.8.8.8"
